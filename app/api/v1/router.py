@@ -3,7 +3,7 @@
 from fastapi import APIRouter, status
 from fastapi.responses import JSONResponse
 
-from app.api.v1.endpoints import auth, categories, expenses
+from app.api.v1.endpoints import auth, categories, expenses, reports
 from app.core.redis import check_redis_health
 from app.db.session import check_db_health
 from app.schemas.common import ErrorResponse, HealthResponse
@@ -12,6 +12,7 @@ api_router = APIRouter()
 api_router.include_router(auth.router)
 api_router.include_router(categories.router)
 api_router.include_router(expenses.router)
+api_router.include_router(reports.router)
 
 
 @api_router.get(
