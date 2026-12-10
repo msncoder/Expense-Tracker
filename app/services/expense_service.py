@@ -1,9 +1,11 @@
 """Expense business logic with strict per-user ownership isolation."""
 
+import logging
 import uuid
 
 from fastapi import status
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import (
@@ -11,6 +13,7 @@ from app.core.exceptions import (
     PreconditionFailedException,
     PreconditionRequiredException,
 )
+from app.db.models.category import Category
 from app.db.models.expense import Expense
 from app.db.models.user import User
 from app.repositories.category_repository import CategoryRepository
@@ -22,7 +25,11 @@ from app.schemas.expense import (
     ExpenseResponse,
     ExpenseUpdate,
 )
+from app.services.budget_service import OUTBOX_WAKEUP_CHANNEL, BudgetService
 from app.services.idempotency_service import IdempotencyService, compute_request_hash
+
+logger = logging.getLogger(__name__)
+_BUDGET_RELEVANT_UPDATE_FIELDS = frozenset({"amount", "currency", "spent_on", "category_id"})
 
 
 class ExpenseService:
@@ -38,13 +45,31 @@ class ExpenseService:
         self,
         category_id: uuid.UUID,
         user_id: uuid.UUID,
-    ) -> None:
+    ) -> Category:
         category = await self.category_repo.get_by_id_for_user(category_id, user_id)
         if category is None:
             raise NotFoundException(
                 message="Category not found",
                 code="CATEGORY_NOT_FOUND",
             )
+        return category
+
+    async def _notify_outbox_wakeup(self) -> None:
+        """Send a best-effort non-blocking Redis signal so workers wake up immediately."""
+        if self.redis is None:
+            return
+        try:
+            await self.redis.publish(OUTBOX_WAKEUP_CHANNEL, "1")
+        except RedisError as exc:
+            logger.warning("Failed to publish outbox wakeup signal: %s", exc)
+
+    @staticmethod
+    def _has_active_budget(category: Category | None) -> bool:
+        return (
+            category is not None
+            and category.monthly_budget is not None
+            and category.monthly_budget > 0
+        )
 
     async def create_expense(
         self,
@@ -55,7 +80,7 @@ class ExpenseService:
     ) -> tuple[ExpenseResponse, int]:
         """Create an expense, enforcing Idempotency-Key semantics when header is supplied."""
         if idempotency_key is None:
-            await self._ensure_category_owned(payload.category_id, user.id)
+            category = await self._ensure_category_owned(payload.category_id, user.id)
             expense = await self.repo.create_expense(
                 user_id=user.id,
                 category_id=payload.category_id,
@@ -64,7 +89,16 @@ class ExpenseService:
                 description=payload.description,
                 spent_on=payload.spent_on,
             )
+            should_notify = self._has_active_budget(category)
+            if should_notify:
+                BudgetService(self.session).enqueue_budget_check(
+                    user_id=user.id,
+                    category_id=expense.category_id,
+                    spent_on=expense.spent_on,
+                )
             await self.session.commit()
+            if should_notify:
+                await self._notify_outbox_wakeup()
             return ExpenseResponse.model_validate(expense), status.HTTP_201_CREATED
 
         idemp = IdempotencyService(self.session, self.redis)
@@ -81,7 +115,7 @@ class ExpenseService:
                 return cached, claim.cached_status or status.HTTP_201_CREATED
 
             try:
-                await self._ensure_category_owned(payload.category_id, user.id)
+                category = await self._ensure_category_owned(payload.category_id, user.id)
                 expense = await self.repo.create_expense(
                     user_id=user.id,
                     category_id=payload.category_id,
@@ -90,6 +124,13 @@ class ExpenseService:
                     description=payload.description,
                     spent_on=payload.spent_on,
                 )
+                should_notify = self._has_active_budget(category)
+                if should_notify:
+                    BudgetService(self.session).enqueue_budget_check(
+                        user_id=user.id,
+                        category_id=expense.category_id,
+                        spent_on=expense.spent_on,
+                    )
                 response_model = ExpenseResponse.model_validate(expense)
                 await idemp.complete(
                     record_id=claim.record_id,  # type: ignore[arg-type]
@@ -97,12 +138,15 @@ class ExpenseService:
                     response_body=response_model.model_dump(mode="json"),
                 )
                 await self.session.commit()
-                return response_model, status.HTTP_201_CREATED
             except Exception:
                 await self.session.rollback()
                 raise
         finally:
             await idemp.release_redis_lock(user.id, idempotency_key, lock_token)
+
+        if should_notify:
+            await self._notify_outbox_wakeup()
+        return response_model, status.HTTP_201_CREATED
 
     async def list_expenses(
         self,
@@ -166,8 +210,9 @@ class ExpenseService:
         """Atomically verify version and update an expense in a single SQL statement."""
         expected_version = self.parse_etag_version(if_match)
         update_values = payload.model_dump(exclude_unset=True, exclude_none=True)
+        target_category: Category | None = None
         if "category_id" in update_values:
-            await self._ensure_category_owned(update_values["category_id"], user.id)
+            target_category = await self._ensure_category_owned(update_values["category_id"], user.id)
 
         updated = await self.repo.update_for_user(
             expense_id=expense_id,
@@ -186,7 +231,25 @@ class ExpenseService:
                 message="Expense has been modified by another request",
                 code="VERSION_CONFLICT",
             )
+
+        should_notify = False
+        if any(field in update_values for field in _BUDGET_RELEVANT_UPDATE_FIELDS):
+            if target_category is None:
+                target_category = await self.category_repo.get_by_id_for_user(
+                    updated.category_id,
+                    user.id,
+                )
+            should_notify = self._has_active_budget(target_category)
+            if should_notify:
+                BudgetService(self.session).enqueue_budget_check(
+                    user_id=user.id,
+                    category_id=updated.category_id,
+                    spent_on=updated.spent_on,
+                )
+
         await self.session.commit()
+        if should_notify:
+            await self._notify_outbox_wakeup()
         return updated
 
     async def delete_expense(self, user: User, expense_id: uuid.UUID) -> None:

@@ -131,10 +131,11 @@ async def update_expense(
     response: Response,
     current_user: CurrentUser,
     db: DBSession,
+    redis: RedisClient,
     if_match: Annotated[str | None, Header(alias="If-Match")] = None,
 ) -> ExpenseResponse:
     """Update a user-owned expense with single-SQL optimistic locking."""
-    service = ExpenseService(db)
+    service = ExpenseService(db, redis=redis)
     updated = await service.update_expense(
         current_user,
         expense_id,

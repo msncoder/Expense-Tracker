@@ -15,6 +15,7 @@ from app.db.models.user import User
 from app.utils.currency import quantize_money
 
 BUDGET_CHECK_EVENT = "BUDGET_CHECK"
+OUTBOX_WAKEUP_CHANNEL = "outbox:wakeup"
 THRESHOLDS: tuple[int, ...] = (80, 100)
 
 
