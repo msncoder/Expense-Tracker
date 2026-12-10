@@ -2,6 +2,8 @@
 
 import uuid
 
+from fastapi import status
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import NotFoundException
@@ -16,13 +18,15 @@ from app.schemas.expense import (
     ExpenseResponse,
     ExpenseUpdate,
 )
+from app.services.idempotency_service import IdempotencyService, compute_request_hash
 
 
 class ExpenseService:
     """Service layer for creating, listing, updating, and deleting user expenses."""
 
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession, redis: Redis | None = None) -> None:
         self.session = session
+        self.redis = redis
         self.repo = ExpenseRepository(session)
         self.category_repo = CategoryRepository(session)
 
@@ -38,19 +42,63 @@ class ExpenseService:
                 code="CATEGORY_NOT_FOUND",
             )
 
-    async def create_expense(self, user: User, payload: ExpenseCreate) -> Expense:
-        """Create an expense after verifying category ownership (404 on mismatch)."""
-        await self._ensure_category_owned(payload.category_id, user.id)
-        expense = await self.repo.create_expense(
-            user_id=user.id,
-            category_id=payload.category_id,
-            amount=payload.amount,
-            currency=payload.currency,
-            description=payload.description,
-            spent_on=payload.spent_on,
-        )
-        await self.session.commit()
-        return expense
+    async def create_expense(
+        self,
+        user: User,
+        payload: ExpenseCreate,
+        *,
+        idempotency_key: str | None = None,
+    ) -> tuple[ExpenseResponse, int]:
+        """Create an expense, enforcing Idempotency-Key semantics when header is supplied."""
+        if idempotency_key is None:
+            await self._ensure_category_owned(payload.category_id, user.id)
+            expense = await self.repo.create_expense(
+                user_id=user.id,
+                category_id=payload.category_id,
+                amount=payload.amount,
+                currency=payload.currency,
+                description=payload.description,
+                spent_on=payload.spent_on,
+            )
+            await self.session.commit()
+            return ExpenseResponse.model_validate(expense), status.HTTP_201_CREATED
+
+        idemp = IdempotencyService(self.session, self.redis)
+        lock_token = await idemp.acquire_redis_lock(user.id, idempotency_key)
+        try:
+            request_hash = compute_request_hash(payload)
+            claim = await idemp.claim_or_replay(
+                user_id=user.id,
+                idempotency_key=idempotency_key,
+                request_hash=request_hash,
+            )
+            if not claim.is_owner:
+                cached = ExpenseResponse.model_validate(claim.cached_body)
+                return cached, claim.cached_status or status.HTTP_201_CREATED
+
+            try:
+                await self._ensure_category_owned(payload.category_id, user.id)
+                expense = await self.repo.create_expense(
+                    user_id=user.id,
+                    category_id=payload.category_id,
+                    amount=payload.amount,
+                    currency=payload.currency,
+                    description=payload.description,
+                    spent_on=payload.spent_on,
+                )
+                response_model = ExpenseResponse.model_validate(expense)
+                await idemp.complete(
+                    record_id=claim.record_id,  # type: ignore[arg-type]
+                    response_status=status.HTTP_201_CREATED,
+                    response_body=response_model.model_dump(mode="json"),
+                )
+                await self.session.commit()
+                return response_model, status.HTTP_201_CREATED
+            except Exception:
+                await self.session.rollback()
+                raise
+        finally:
+            await idemp.release_redis_lock(user.id, idempotency_key, lock_token)
 
     async def list_expenses(
         self,

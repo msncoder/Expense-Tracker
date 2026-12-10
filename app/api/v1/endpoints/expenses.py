@@ -3,9 +3,9 @@
 from typing import Annotated
 import uuid
 
-from fastapi import APIRouter, Query, Response, status
+from fastapi import APIRouter, Header, Query, Response, status
 
-from app.api.deps import CurrentUser, DBSession
+from app.api.deps import CurrentUser, DBSession, RedisClient
 from app.schemas.common import CursorPage, ErrorResponse
 from app.schemas.expense import (
     ExpenseCreate,
@@ -23,23 +23,36 @@ router = APIRouter(prefix="/expenses", tags=["Expenses"])
     status_code=status.HTTP_201_CREATED,
     response_model=ExpenseResponse,
     summary="Create an expense",
-    description="Creates a new expense in an owned category with strict Decimal money validation.",
+    description=(
+        "Creates a new expense in an owned category with strict Decimal money validation. "
+        "Supports safe retries via the optional Idempotency-Key header (24-hour TTL)."
+    ),
     responses={
         status.HTTP_201_CREATED: {"model": ExpenseResponse},
         status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
         status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+        status.HTTP_409_CONFLICT: {"model": ErrorResponse},
         status.HTTP_422_UNPROCESSABLE_ENTITY: {"model": ErrorResponse},
     },
 )
 async def create_expense(
     payload: ExpenseCreate,
+    response: Response,
     current_user: CurrentUser,
     db: DBSession,
+    redis: RedisClient,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> ExpenseResponse:
     """Create an expense owned by the authenticated user."""
-    service = ExpenseService(db)
-    expense = await service.create_expense(current_user, payload)
-    return ExpenseResponse.model_validate(expense)
+    service = ExpenseService(db, redis=redis)
+    expense_resp, status_code = await service.create_expense(
+        current_user,
+        payload,
+        idempotency_key=idempotency_key,
+    )
+    response.status_code = status_code
+    response.headers["ETag"] = f'"{expense_resp.version}"'
+    return expense_resp
 
 
 @router.get(
