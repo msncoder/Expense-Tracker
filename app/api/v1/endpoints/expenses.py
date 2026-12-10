@@ -3,7 +3,7 @@
 from typing import Annotated
 import uuid
 
-from fastapi import APIRouter, Header, Query, Response, status
+from fastapi import APIRouter, File, Header, Query, Response, UploadFile, status
 
 from app.api.deps import CurrentUser, DBSession, RedisClient
 from app.schemas.common import CursorPage, ErrorResponse
@@ -13,9 +13,41 @@ from app.schemas.expense import (
     ExpenseResponse,
     ExpenseUpdate,
 )
+from app.schemas.import_job import ImportJobAcceptedResponse
 from app.services.expense_service import ExpenseService
+from app.services.import_service import ImportService
 
 router = APIRouter(prefix="/expenses", tags=["Expenses"])
+
+
+@router.post(
+    "/import",
+    tags=["Imports"],
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=ImportJobAcceptedResponse,
+    summary="Import expenses from a CSV file",
+    description=(
+        "Streams a CSV file (up to 100,000 rows) to temporary storage, checks SHA-256 "
+        "deduplication per user, and queues an asynchronous bulk import job."
+    ),
+    responses={
+        status.HTTP_202_ACCEPTED: {"model": ImportJobAcceptedResponse},
+        status.HTTP_400_BAD_REQUEST: {"model": ErrorResponse},
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_409_CONFLICT: {"model": ErrorResponse},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"model": ErrorResponse},
+    },
+)
+async def import_expenses_csv(
+    current_user: CurrentUser,
+    db: DBSession,
+    redis: RedisClient,
+    file: UploadFile = File(..., description="CSV file containing expense rows"),
+) -> ImportJobAcceptedResponse:
+    """Queue an asynchronous bulk CSV expense import job."""
+    service = ImportService(db, redis=redis)
+    job = await service.enqueue_csv_import(user=current_user, file=file)
+    return ImportJobAcceptedResponse.model_validate(job)
 
 
 @router.post(
