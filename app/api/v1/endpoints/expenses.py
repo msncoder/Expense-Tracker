@@ -3,9 +3,9 @@
 from typing import Annotated
 import uuid
 
-from fastapi import APIRouter, File, Header, Query, Response, UploadFile, status
+from fastapi import APIRouter, Body, File, Header, Query, Response, UploadFile, status
 
-from app.api.deps import CurrentUser, DBSession, RedisClient
+from app.api.deps import CurrentUser, DBSession, ReceiptStorageDep, RedisClient
 from app.schemas.common import CursorPage, ErrorResponse
 from app.schemas.expense import (
     ExpenseCreate,
@@ -14,8 +14,15 @@ from app.schemas.expense import (
     ExpenseUpdate,
 )
 from app.schemas.import_job import ImportJobAcceptedResponse
+from app.schemas.receipt import (
+    ReceiptConfirmRequest,
+    ReceiptDownloadResponse,
+    ReceiptUploadRequest,
+    ReceiptUploadResponse,
+)
 from app.services.expense_service import ExpenseService
 from app.services.import_service import ImportService
+from app.services.receipt_service import ReceiptService
 
 router = APIRouter(prefix="/expenses", tags=["Expenses"])
 
@@ -182,7 +189,7 @@ async def update_expense(
     "/{expense_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Delete an expense",
-    description="Deletes an expense owned by the authenticated user.",
+    description="Deletes an expense owned by the authenticated user and cleans up any attached S3 receipt.",
     responses={
         status.HTTP_204_NO_CONTENT: {"description": "Expense deleted"},
         status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
@@ -193,8 +200,112 @@ async def delete_expense(
     expense_id: uuid.UUID,
     current_user: CurrentUser,
     db: DBSession,
+    receipt_storage: ReceiptStorageDep,
 ) -> Response:
-    """Delete a user-owned expense."""
+    """Delete a user-owned expense and its attached receipt if present."""
     service = ExpenseService(db)
-    await service.delete_expense(current_user, expense_id)
+    await service.delete_expense(
+        current_user,
+        expense_id,
+        receipt_storage=receipt_storage,
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/{expense_id}/receipt",
+    tags=["Receipts"],
+    status_code=status.HTTP_200_OK,
+    response_model=ReceiptUploadResponse,
+    summary="Request a pre-signed S3 receipt upload URL",
+    description=(
+        "Generates a pre-signed upload URL scoped to receipts/{user_id}/{expense_id}/{uuid}.{ext} "
+        "for JPG, PNG, or PDF files up to 5 MB."
+    ),
+    responses={
+        status.HTTP_200_OK: {"model": ReceiptUploadResponse},
+        status.HTTP_400_BAD_REQUEST: {"model": ErrorResponse},
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"model": ErrorResponse},
+    },
+)
+async def request_receipt_upload_url(
+    expense_id: uuid.UUID,
+    current_user: CurrentUser,
+    db: DBSession,
+    receipt_storage: ReceiptStorageDep,
+    payload: ReceiptUploadRequest | None = Body(default=None),
+) -> ReceiptUploadResponse:
+    """Return a pre-signed upload URL and target receipt_key for an owned expense."""
+    service = ReceiptService(db, storage=receipt_storage)
+    request_payload = payload or ReceiptUploadRequest()
+    return await service.request_upload_url(
+        user=current_user,
+        expense_id=expense_id,
+        payload=request_payload,
+    )
+
+
+@router.post(
+    "/{expense_id}/receipt/confirm",
+    tags=["Receipts"],
+    status_code=status.HTTP_200_OK,
+    response_model=ExpenseResponse,
+    summary="Confirm uploaded S3 receipt",
+    description=(
+        "Verifies that the uploaded object exists in storage, is at most 5 MB, and has valid "
+        "JPG, PNG, or PDF magic bytes before attaching receipt_key to the expense."
+    ),
+    responses={
+        status.HTTP_200_OK: {"model": ExpenseResponse},
+        status.HTTP_400_BAD_REQUEST: {"model": ErrorResponse},
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"model": ErrorResponse},
+    },
+)
+async def confirm_receipt_upload(
+    expense_id: uuid.UUID,
+    payload: ReceiptConfirmRequest,
+    response: Response,
+    current_user: CurrentUser,
+    db: DBSession,
+    receipt_storage: ReceiptStorageDep,
+) -> ExpenseResponse:
+    """Validate uploaded receipt magic bytes and attach receipt_key to the expense."""
+    service = ReceiptService(db, storage=receipt_storage)
+    expense = await service.confirm_receipt(
+        user=current_user,
+        expense_id=expense_id,
+        payload=payload,
+    )
+    response.headers["ETag"] = f'"{expense.version}"'
+    return ExpenseResponse.model_validate(expense)
+
+
+@router.get(
+    "/{expense_id}/receipt",
+    tags=["Receipts"],
+    status_code=status.HTTP_200_OK,
+    response_model=ReceiptDownloadResponse,
+    summary="Get a 15-minute pre-signed receipt download link",
+    description="Returns a time-limited (15-minute) pre-signed S3 URL to download the expense receipt.",
+    responses={
+        status.HTTP_200_OK: {"model": ReceiptDownloadResponse},
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+    },
+)
+async def get_receipt_download_url(
+    expense_id: uuid.UUID,
+    current_user: CurrentUser,
+    db: DBSession,
+    receipt_storage: ReceiptStorageDep,
+) -> ReceiptDownloadResponse:
+    """Return a 15-minute pre-signed download link for an expense's receipt."""
+    service = ReceiptService(db, storage=receipt_storage)
+    return await service.get_download_url(
+        user=current_user,
+        expense_id=expense_id,
+    )

@@ -27,6 +27,7 @@ from app.schemas.expense import (
 )
 from app.services.budget_service import OUTBOX_WAKEUP_CHANNEL, BudgetService
 from app.services.idempotency_service import IdempotencyService, compute_request_hash
+from app.services.receipt_service import ReceiptService, ReceiptStorageBackend
 
 logger = logging.getLogger(__name__)
 _BUDGET_RELEVANT_UPDATE_FIELDS = frozenset({"amount", "currency", "spent_on", "category_id"})
@@ -252,8 +253,14 @@ class ExpenseService:
             await self._notify_outbox_wakeup()
         return updated
 
-    async def delete_expense(self, user: User, expense_id: uuid.UUID) -> None:
-        """Delete a user-owned expense, raising 404 if missing or owned by someone else."""
+    async def delete_expense(
+        self,
+        user: User,
+        expense_id: uuid.UUID,
+        *,
+        receipt_storage: ReceiptStorageBackend | None = None,
+    ) -> None:
+        """Delete a user-owned expense and clean up any attached S3 receipt."""
         deleted = await self.repo.delete_for_user(
             expense_id=expense_id,
             user_id=user.id,
@@ -263,4 +270,9 @@ class ExpenseService:
                 message="Expense not found",
                 code="EXPENSE_NOT_FOUND",
             )
+        receipt_key = deleted.receipt_key
         await self.session.commit()
+
+        if receipt_key:
+            receipt_service = ReceiptService(self.session, storage=receipt_storage)
+            await receipt_service.cleanup_deleted_receipt(receipt_key)

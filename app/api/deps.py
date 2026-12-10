@@ -14,11 +14,20 @@ from app.core.security import decode_access_token
 from app.db.models.user import User
 from app.db.session import get_db
 from app.repositories.user_repository import UserRepository
+from app.services.receipt_service import ReceiptStorageBackend, S3ReceiptStorage
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
 DBSession = Annotated[AsyncSession, Depends(get_db)]
 RedisClient = Annotated[Redis, Depends(get_redis)]
+
+
+def get_receipt_storage() -> ReceiptStorageBackend:
+    """Provide the configured S3/MinIO receipt storage backend."""
+    return S3ReceiptStorage()
+
+
+ReceiptStorageDep = Annotated[ReceiptStorageBackend, Depends(get_receipt_storage)]
 
 
 async def get_current_user(
