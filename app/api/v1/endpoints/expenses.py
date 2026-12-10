@@ -111,12 +111,18 @@ async def get_expense(
     status_code=status.HTTP_200_OK,
     response_model=ExpenseResponse,
     summary="Update an expense",
-    description="Partially updates an owned expense and increments its version.",
+    description=(
+        "Partially updates an owned expense using optimistic locking. "
+        "Requires an If-Match header matching the expense ETag version; returns 428 if missing "
+        "or 412 if another update occurred."
+    ),
     responses={
         status.HTTP_200_OK: {"model": ExpenseResponse},
         status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
         status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+        status.HTTP_412_PRECONDITION_FAILED: {"model": ErrorResponse},
         status.HTTP_422_UNPROCESSABLE_ENTITY: {"model": ErrorResponse},
+        status.HTTP_428_PRECONDITION_REQUIRED: {"model": ErrorResponse},
     },
 )
 async def update_expense(
@@ -125,10 +131,16 @@ async def update_expense(
     response: Response,
     current_user: CurrentUser,
     db: DBSession,
+    if_match: Annotated[str | None, Header(alias="If-Match")] = None,
 ) -> ExpenseResponse:
-    """Update a user-owned expense."""
+    """Update a user-owned expense with single-SQL optimistic locking."""
     service = ExpenseService(db)
-    updated = await service.update_expense(current_user, expense_id, payload)
+    updated = await service.update_expense(
+        current_user,
+        expense_id,
+        payload,
+        if_match=if_match,
+    )
     response.headers["ETag"] = f'"{updated.version}"'
     return ExpenseResponse.model_validate(updated)
 

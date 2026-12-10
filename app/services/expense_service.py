@@ -6,7 +6,11 @@ from fastapi import status
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import NotFoundException
+from app.core.exceptions import (
+    NotFoundException,
+    PreconditionFailedException,
+    PreconditionRequiredException,
+)
 from app.db.models.expense import Expense
 from app.db.models.user import User
 from app.repositories.category_repository import CategoryRepository
@@ -125,13 +129,42 @@ class ExpenseService:
             )
         return expense
 
+    @staticmethod
+    def parse_etag_version(if_match: str | None) -> int:
+        """Parse version integer from an If-Match ETag header (428 if missing, 412 if invalid)."""
+        if if_match is None or not if_match.strip():
+            raise PreconditionRequiredException(
+                message="If-Match header is required for updating an expense",
+                code="IF_MATCH_REQUIRED",
+            )
+        cleaned = if_match.strip()
+        if cleaned.startswith("W/"):
+            cleaned = cleaned[2:].strip()
+        cleaned = cleaned.strip('"').strip()
+        try:
+            version = int(cleaned)
+        except ValueError as exc:
+            raise PreconditionFailedException(
+                message="Invalid If-Match ETag version",
+                code="VERSION_CONFLICT",
+            ) from exc
+        if version < 1:
+            raise PreconditionFailedException(
+                message="Invalid If-Match ETag version",
+                code="VERSION_CONFLICT",
+            )
+        return version
+
     async def update_expense(
         self,
         user: User,
         expense_id: uuid.UUID,
         payload: ExpenseUpdate,
+        *,
+        if_match: str | None,
     ) -> Expense:
-        """Update fields on a user-owned expense in a single SQL statement."""
+        """Atomically verify version and update an expense in a single SQL statement."""
+        expected_version = self.parse_etag_version(if_match)
         update_values = payload.model_dump(exclude_unset=True, exclude_none=True)
         if "category_id" in update_values:
             await self._ensure_category_owned(update_values["category_id"], user.id)
@@ -140,11 +173,18 @@ class ExpenseService:
             expense_id=expense_id,
             user_id=user.id,
             values=update_values,
+            expected_version=expected_version,
         )
         if updated is None:
-            raise NotFoundException(
-                message="Expense not found",
-                code="EXPENSE_NOT_FOUND",
+            exists = await self.repo.exists_for_user(expense_id, user.id)
+            if not exists:
+                raise NotFoundException(
+                    message="Expense not found",
+                    code="EXPENSE_NOT_FOUND",
+                )
+            raise PreconditionFailedException(
+                message="Expense has been modified by another request",
+                code="VERSION_CONFLICT",
             )
         await self.session.commit()
         return updated
