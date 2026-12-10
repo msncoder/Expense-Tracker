@@ -236,3 +236,58 @@ async def test_user_isolation_across_endpoints(
     # Non-existent expense returns 404
     missing_resp = await client.get(f"/api/v1/expenses/{uuid.uuid4()}", headers=user_a["headers"])
     assert missing_resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_expense_filter_range_validation_and_update_errors(
+    client: AsyncClient,
+    create_auth_user,
+) -> None:
+    """Invalid date/amount filter ranges return 422; updating missing/empty expense fails cleanly."""
+    user = await create_auth_user(base_currency="USD")
+    cat = (
+        await client.post("/api/v1/categories", headers=user["headers"], json={"name": "Misc"})
+    ).json()
+
+    bad_dates = await client.get(
+        "/api/v1/expenses",
+        headers=user["headers"],
+        params={"date_from": "2026-10-15", "date_to": "2026-10-01"},
+    )
+    assert bad_dates.status_code == 422
+
+    bad_amounts = await client.get(
+        "/api/v1/expenses",
+        headers=user["headers"],
+        params={"min_amount": "100.00", "max_amount": "10.00"},
+    )
+    assert bad_amounts.status_code == 422
+
+    missing_patch = await client.patch(
+        f"/api/v1/expenses/{uuid.uuid4()}",
+        headers={**user["headers"], "If-Match": '"1"'},
+        json={"description": "Does not exist"},
+    )
+    assert missing_patch.status_code == 404
+
+    created = (
+        await client.post(
+            "/api/v1/expenses",
+            headers=user["headers"],
+            json={
+                "category_id": cat["id"],
+                "amount": "10.00",
+                "currency": "USD",
+                "description": "Item",
+                "spent_on": "2026-10-01",
+            },
+        )
+    ).json()
+
+    empty_patch = await client.patch(
+        f"/api/v1/expenses/{created['id']}",
+        headers={**user["headers"], "If-Match": '"1"'},
+        json={},
+    )
+    assert empty_patch.status_code == 422
+
