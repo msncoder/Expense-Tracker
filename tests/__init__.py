@@ -1,1 +1,1 @@
-"""Automated test suite package."""
+"""Integration and unit test suite for Expense Tracker API."""
