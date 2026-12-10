@@ -3,11 +3,13 @@
 from fastapi import APIRouter, status
 from fastapi.responses import JSONResponse
 
+from app.api.v1.endpoints import auth
 from app.core.redis import check_redis_health
 from app.db.session import check_db_health
 from app.schemas.common import ErrorResponse, HealthResponse
 
 api_router = APIRouter()
+api_router.include_router(auth.router)
 
 
 @api_router.get(
