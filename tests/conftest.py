@@ -337,7 +337,6 @@ def create_auth_user(
         *,
         email: str | None = None,
         password: str = "StrongPass123!",
-        full_name: str = "Test User",
         base_currency: str = "PKR",
     ) -> dict[str, object]:
         resolved_email = email or f"user-{uuid.uuid4().hex[:10]}@example.com"
@@ -346,7 +345,6 @@ def create_auth_user(
             json={
                 "email": resolved_email,
                 "password": password,
-                "full_name": full_name,
                 "base_currency": base_currency,
             },
         )
