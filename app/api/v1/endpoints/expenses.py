@@ -1,0 +1,142 @@
+"""Expense CRUD and cursor-paginated listing REST API endpoints."""
+
+from typing import Annotated
+import uuid
+
+from fastapi import APIRouter, Query, Response, status
+
+from app.api.deps import CurrentUser, DBSession
+from app.schemas.common import CursorPage, ErrorResponse
+from app.schemas.expense import (
+    ExpenseCreate,
+    ExpenseFilterParams,
+    ExpenseResponse,
+    ExpenseUpdate,
+)
+from app.services.expense_service import ExpenseService
+
+router = APIRouter(prefix="/expenses", tags=["Expenses"])
+
+
+@router.post(
+    "",
+    status_code=status.HTTP_201_CREATED,
+    response_model=ExpenseResponse,
+    summary="Create an expense",
+    description="Creates a new expense in an owned category with strict Decimal money validation.",
+    responses={
+        status.HTTP_201_CREATED: {"model": ExpenseResponse},
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"model": ErrorResponse},
+    },
+)
+async def create_expense(
+    payload: ExpenseCreate,
+    current_user: CurrentUser,
+    db: DBSession,
+) -> ExpenseResponse:
+    """Create an expense owned by the authenticated user."""
+    service = ExpenseService(db)
+    expense = await service.create_expense(current_user, payload)
+    return ExpenseResponse.model_validate(expense)
+
+
+@router.get(
+    "",
+    status_code=status.HTTP_200_OK,
+    response_model=CursorPage[ExpenseResponse],
+    summary="List expenses with filters and cursor pagination",
+    description=(
+        "Lists the authenticated user's expenses sorted by spent_on DESC, id DESC "
+        "using keyset cursor pagination and optional filters."
+    ),
+    responses={
+        status.HTTP_200_OK: {"model": CursorPage[ExpenseResponse]},
+        status.HTTP_400_BAD_REQUEST: {"model": ErrorResponse},
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"model": ErrorResponse},
+    },
+)
+async def list_expenses(
+    filters: Annotated[ExpenseFilterParams, Query()],
+    current_user: CurrentUser,
+    db: DBSession,
+) -> CursorPage[ExpenseResponse]:
+    """List expenses with filtering and keyset pagination."""
+    service = ExpenseService(db)
+    return await service.list_expenses(current_user, filters)
+
+
+@router.get(
+    "/{expense_id}",
+    status_code=status.HTTP_200_OK,
+    response_model=ExpenseResponse,
+    summary="Get a single expense",
+    description="Fetches one user-owned expense and sets an ETag header based on its version.",
+    responses={
+        status.HTTP_200_OK: {"model": ExpenseResponse},
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+    },
+)
+async def get_expense(
+    expense_id: uuid.UUID,
+    response: Response,
+    current_user: CurrentUser,
+    db: DBSession,
+) -> ExpenseResponse:
+    """Get a single expense owned by the authenticated user."""
+    service = ExpenseService(db)
+    expense = await service.get_expense(current_user, expense_id)
+    response.headers["ETag"] = f'"{expense.version}"'
+    return ExpenseResponse.model_validate(expense)
+
+
+@router.patch(
+    "/{expense_id}",
+    status_code=status.HTTP_200_OK,
+    response_model=ExpenseResponse,
+    summary="Update an expense",
+    description="Partially updates an owned expense and increments its version.",
+    responses={
+        status.HTTP_200_OK: {"model": ExpenseResponse},
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {"model": ErrorResponse},
+    },
+)
+async def update_expense(
+    expense_id: uuid.UUID,
+    payload: ExpenseUpdate,
+    response: Response,
+    current_user: CurrentUser,
+    db: DBSession,
+) -> ExpenseResponse:
+    """Update a user-owned expense."""
+    service = ExpenseService(db)
+    updated = await service.update_expense(current_user, expense_id, payload)
+    response.headers["ETag"] = f'"{updated.version}"'
+    return ExpenseResponse.model_validate(updated)
+
+
+@router.delete(
+    "/{expense_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete an expense",
+    description="Deletes an expense owned by the authenticated user.",
+    responses={
+        status.HTTP_204_NO_CONTENT: {"description": "Expense deleted"},
+        status.HTTP_401_UNAUTHORIZED: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+    },
+)
+async def delete_expense(
+    expense_id: uuid.UUID,
+    current_user: CurrentUser,
+    db: DBSession,
+) -> Response:
+    """Delete a user-owned expense."""
+    service = ExpenseService(db)
+    await service.delete_expense(current_user, expense_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
