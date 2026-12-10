@@ -451,6 +451,20 @@ The project is not submission-ready until these items are resolved:
 
 ## 11. Final Audit Report
 
+### Audit Verification Evidence
+
+The final audit was checked against the PDF extracted text, all FastAPI route decorators, Pydantic schemas, SQLAlchemy migrations/models, repositories, services, workers, and test source files.
+
+Validation performed for this documentation update:
+
+- `postman/collection.json` parsed successfully with `python -m json.tool`.
+- 19 implemented route requests were counted in the collection.
+- Collection variables include `base_url`, `access_token`, `refresh_token`, `user_id`, `expense_id`, `category_id`, and `job_id`.
+- Receipt routes were checked against the actual router implementation and remain transparently marked as needing a PDF-route-name fix.
+- `pytest -q` was executed again, but collection failed with the pytest-asyncio compatibility error and worker `setup_logging` import errors listed above.
+- The coverage percentage remains unverified because a successful test run was not possible.
+- No real credentials or secrets were added to README or Postman documentation.
+
 ### Mandatory Feature Status
 
 | Area | Status | Evidence and limitation |
